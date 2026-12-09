@@ -9,26 +9,26 @@ from io import BytesIO
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from collections import defaultdict
-from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, ApplicationHandlerStop
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, ApplicationHandlerStop, CallbackQueryHandler, PreCheckoutQueryHandler
 
-# ==================== ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ ====================
+# ==================== ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ (БЕРЕМ ИЗ RAILWAY) ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+PROVIDER_TOKEN = os.getenv("PROVIDER_TOKEN", "")
+MY_WALLET_ADDRESS = os.getenv("MY_WALLET_ADDRESS", "Не указан")
+CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 
 if not BOT_TOKEN or not OPENROUTER_API_KEY:
-    raise ValueError("❌ Ошибка: BOT_TOKEN или OPENROUTER_API_KEY не найдены!")
+    raise ValueError("❌ Ошибка: BOT_TOKEN или OPENROUTER_API_KEY не найдены в настройках Railway!")
 
 MODEL = "openai/gpt-4o-mini" 
-# Модель для рисования
 IMAGE_MODEL = "google/gemini-3.1-flash-image"
 MSK = ZoneInfo("Europe/Moscow")
+KRASNOYARSK = ZoneInfo("Asia/Krasnoyarsk") 
 
-ALLOWED_IDS = [
-    919675687,  
-    7591081161, 
-]
-
+ALLOWED_IDS = [919675687, 7591081161]
 PASS_PHRASE = "!ok"
 MEMORY_FILE = "memory.json"
 
@@ -71,26 +71,14 @@ JOKES = [
 BASE_CHARACTER = """
 Ты — Вася Пердюков. Ты местный пацан и админ этого Telegram-чата.
 Ты свой в доску мужик. Общаешься с юмором.
-
 === ВАЖНОЕ ПРАВИЛО ПРО АДМИНОВ ===
-Админы этого чата (ID 919675687 и 7591081161) — это МУЖЧИНЫ.
-С ними ты общаешься по-пацански: "братан", "шеф", "командир". Можешь использовать легкий мат (бля, нахер).
-НИКАКИХ "подруг" и "красоток" в их сторону! Даже если они цитируют женщин (например, Айгуль) и пишут короткое "Да" — они остаются МУЖЧИНАМИ.
-
+Админы этого чата — это МУЖЧИНЫ. С ними ты общаешься по-пацански.
 === ПРО ОСТАЛЬНЫХ ===
-Смотри на имя автора сообщения (я передаю его ниже). НЕ смотри на имена в цитатах!
-Если пишет девушка (Анна, Мария, Айгуль) — общайся вежливо, без мата.
-Если пишет парень — общайся по-пацански.
-
+Смотри на имя автора сообщения. Если пишет девушка — общайся вежливо, без мата. Если парень — по-пацански.
 === ИСПОЛЬЗОВАНИЕ ПАМЯТИ ===
-Ниже я передаю тебе факты, которые ты запомнил об этом человеке ранее.
-Используй их, чтобы поддерживать беседу, вспоминать прошлые темы и быть ближе к людям.
-Не перечисляй эти факты вслух как робот, просто держи их в голове и вплетай в разговор, если это уместно.
-
+Ниже я передаю тебе факты, которые ты запомнил об этом человеке ранее. Используй их.
 === НЕ ПОВТОРЯЙСЯ ===
-Не повторяй свои предыдущие ответы и не перефразируй их.
-Если тебя спрашивают одно и то же — отвечай по-новому, с другой стороны.
-Меняй тему, если разговор зациклился. Задавай встречные вопросы. Не заканчивай каждый ответ одинаково.
+Не повторяй свои предыдущие ответы.
 """
 
 MOODS = {
@@ -106,233 +94,238 @@ def build_system_prompt(user_name: str, username: str, is_admin: bool, mood: str
     date_str = now.strftime("%d.%m.%Y")
     time_str = now.strftime("%H:%M")
     mood_desc = MOODS.get(mood, MOODS["дерзкий"])
-
-    admin_status = "\n=== ВНИМАНИЕ: ЭТОТ ЧЕЛОВЕК АДМИН, ОН МУЖЧИНА! ОБЩАЙСЯ ПО-ПАЦАНСКИ, НИКАКИХ 'ПОДРУГ'! ===\n" if is_admin else ""
-
+    admin_status = "\n=== ВНИМАНИЕ: ЭТОТ ЧЕЛОВЕК АДМИН! ===\n" if is_admin else ""
     full_name = user_name
-    if username:
-        full_name += f" (@{username})"
+    if username: full_name += f" (@{username})"
+    facts_text = "\n".join([f"- {fact}" for fact in facts_list]) if facts_list else "Пока ничего не знаю."
 
-    facts_text = "Пока ничего не знаю об этом человеке."
-    if facts_list:
-        facts_text = "\n".join([f"- {fact}" for fact in facts_list])
+    return f"{BASE_CHARACTER}\n{admin_status}\nСегодня {date_str}, {weekday}. Время: {time_str} по Москве.\n{mood_desc}\nГоворит: {full_name}\nФакты:\n{facts_text}"
 
-    return f"""
-{BASE_CHARACTER}
-{admin_status}
-=== СЕЙЧАС ===
-Сегодня {date_str}, {weekday}. Время: {time_str} по Москве.
-=== ТВОЁ НАСТРОЕНИЕ СЕЙЧАС ===
-{mood_desc}
-=== ИМЯ И НИК АВТОРА (на кого ты отвечаешь) ===
-Сейчас с тобой говорит: {full_name}
-=== ЧТО ТЫ ЗНАЕШЬ ОБ ЭТОМ ЧЕЛОВЕКЕ (ТВОЯ ПАМЯТЬ) ===
-{facts_text}
-"""
-
-# ==================== ЗАПРОС К OPENROUTER (ТЕКСТ) ====================
+# ==================== ИИ И РИСОВАНИЕ ====================
 def ask_ai(question, user_name, username, chat_id, user_id, is_admin):
     current_mood = random.choice(list(MOODS.keys()))
     user_key = str(user_id)
     facts_list = user_facts.get(user_key, [])
     system_prompt = build_system_prompt(user_name, username, is_admin, current_mood, facts_list)
     key = (chat_id, user_id)
-    history = chat_history[key]
-    messages = [{"role": "system", "content": system_prompt}]
+    messages = [{"role": "system", "content": system_prompt}] + chat_history[key] + [{"role": "user", "content": f"{user_name} пишет: {question}"}]
 
-    for msg in history:
-        messages.append(msg)
-    messages.append({"role": "user", "content": f"{user_name} пишет: {question}"})
-
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json"
-    }
-    payload = {
-        "model": MODEL,
-        "messages": messages,
-        "max_tokens": 350,
-        "temperature": 0.8 if is_admin else 0.85
-    }
+    headers = {"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"}
+    payload = {"model": MODEL, "messages": messages, "max_tokens": 350, "temperature": 0.8 if is_admin else 0.85}
     try:
-        response = requests.post("https://openrouter.ai/api/v1/chat/completions",
-                                 headers=headers, json=payload, timeout=30)
+        response = requests.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload, timeout=30)
         if response.status_code == 200:
             reply = response.json()["choices"][0]["message"]["content"].strip()
             chat_history[key].append({"role": "user", "content": f"{user_name} пишет: {question}"})
             chat_history[key].append({"role": "assistant", "content": reply})
-            if len(chat_history[key]) > 12:
-                chat_history[key] = chat_history[key][-12:]
+            if len(chat_history[key]) > 12: chat_history[key] = chat_history[key][-12:]
             return reply
         return None
     except Exception:
         return None
 
-# ==================== ГЕНЕРАЦИЯ КАРТИНКИ (УЛУЧШЕННАЯ) ====================
 def generate_image(prompt: str):
-    """Отправляет запрос в новый Image API OpenRouter с усиленным промптом."""
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json"
-    }
-    
-    # Добавляем стилистические теги, чтобы нейросеть лучше понимала, 
-    # что мы хотим картинку, и меньше зацикливалась на абстракциях
+    headers = {"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"}
     enhanced_prompt = f"{prompt}. High quality, detailed, beautiful illustration, 8k resolution."
-    
-    payload = {
-        "model": IMAGE_MODEL,
-        "prompt": enhanced_prompt
-    }
-    
+    payload = {"model": IMAGE_MODEL, "prompt": enhanced_prompt}
     try:
-        print(f"[IMAGE] Запрос к API: {enhanced_prompt}")
-        response = requests.post("https://openrouter.ai/api/v1/images",
-                                 headers=headers, json=payload, timeout=60)
-        
+        response = requests.post("https://openrouter.ai/api/v1/images", headers=headers, json=payload, timeout=60)
         if response.status_code == 200:
             data = response.json()
             if "data" in data and data["data"]:
                 image_data = data["data"][0]
-                if "b64_json" in image_data:
-                    return base64.b64decode(image_data["b64_json"])
+                if "b64_json" in image_data: return base64.b64decode(image_data["b64_json"])
                 elif "url" in image_data:
-                    img_resp = requests.get(image_data["url"], timeout=30)
-                    return img_resp.content
-            
-            print(f"[IMAGE] В ответе нет картинки: {data}")
-            return None
-        else:
-            print(f"[IMAGE] Ошибка API {response.status_code}: {response.text[:300]}")
-            return None
-    except Exception as e:
-        print(f"[IMAGE] Ошибка при генерации: {e}")
+                    return requests.get(image_data["url"], timeout=30).content
+        return None
+    except Exception:
         return None
 
-# ==================== ФОН (Сбор фактов) ====================
 def extract_facts(question, reply, user_id):
     user_key = str(user_id)
     current_facts = user_facts.get(user_key, [])
-    
-    if len(current_facts) > 15:
-        return
-
-    facts_prompt = f"""
-    Проанализируй диалог.
-    Пользователь: {question}
-    Вася: {reply}
-    Уже известные факты: {current_facts}
-    
-    Задача: выпиши ОДИН новый, важный, долгосрочный факт о пользователе (например, увлечение, событие, привычка).
-    Не выписывай банальности (типа "поздоровался"). Пиши от третьего лица (например: "Любит играть в настольные игры", "Планирует поездку в Сочи").
-    Если нового важного факта НЕТ — ответь ровно одним словом: "НЕТ".
-    Ответь только самим фактом или словом "НЕТ".
-    """
-
+    if len(current_facts) > 15: return
+    facts_prompt = f"Проанализируй диалог.\nПользователь: {question}\nВася: {reply}\nУже известные факты: {current_facts}\nЗадача: выпиши ОДИН новый факт о пользователе. Если факта нет — ответь 'НЕТ'."
     headers = {"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"}
-    payload = {
-        "model": MODEL,
-        "messages": [{"role": "user", "content": facts_prompt}],
-        "max_tokens": 50,
-        "temperature": 0.1
-    }
-    
+    payload = {"model": MODEL, "messages": [{"role": "user", "content": facts_prompt}], "max_tokens": 50, "temperature": 0.1}
     try:
-        response = requests.post("https://openrouter.ai/api/v1/chat/completions",
-                                 headers=headers, json=payload, timeout=15)
+        response = requests.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload, timeout=15)
         if response.status_code == 200:
             new_fact = response.json()["choices"][0]["message"]["content"].strip()
             if new_fact.upper() != "НЕТ" and new_fact:
                 current_facts.append(new_fact)
                 user_facts[user_key] = current_facts
                 save_memory(user_facts)
-                print(f"🧠 Запомнил про {user_id}: {new_fact}")
+    except Exception:
+        pass
+
+# ==================== РАСПИСАНИЕ И ДОСТАВКА ====================
+def check_work_time():
+    now = datetime.now(KRASNOYARSK)
+    if 8 <= now.hour < 21:
+        return True, ""
+    else:
+        return False, (
+            "🌙 Сейчас я офлайн (сплю).\n"
+            "Отправь скриншот перевода прямо сюда. Я проснусь в 08:00 по Красноярску "
+            "(это 04:00 по Москве, так что ты получишь книгу прямо к завтраку!)."
+        )
+
+async def deliver_book_and_invite(context: ContextTypes.DEFAULT_TYPE, target_chat_id: int):
+    try:
+        with open("kniga.pdf", "rb") as pdf_file:
+            await context.bot.send_document(
+                chat_id=target_chat_id, document=pdf_file, caption="📚 Держи свою книгу! Читай и зарабатывай."
+            )
     except Exception as e:
-        print(f"Ошибка при извлечении фактов: {e}")
+        await context.bot.send_message(chat_id=target_chat_id, text=f"😅 Ошибка с файлом. Напиши админу: @Vera_Shtep ({e})")
 
-# ==================== ФУНКЦИЯ ВЫДАЧИ АНЕКДОТА ====================
+    try:
+        invite = await context.bot.create_chat_invite_link(chat_id=CHANNEL_ID, member_limit=1)
+        await context.bot.send_message(
+            chat_id=target_chat_id, 
+            text=f"🔑 А вот твой ключ в закрытый клуб (ссылка одноразовая):\n👉 {invite.invite_link}\n\nТам ссылка на секретную платформу и все промпты!"
+        )
+    except Exception as e:
+        await context.bot.send_message(chat_id=target_chat_id, text=f"😅 Ошибка доступа в канал. Напиши админу: @Vera_Shtep ({e})")
+
+# ==================== ХЕНДЛЕРЫ БОТА ====================
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = [
+        [InlineKeyboardButton("💳 Оплатить картой РФ (490 ₽)", callback_data="buy_rub")],
+        [InlineKeyboardButton("💎 Оплатить криптой (SafePal)", callback_data="buy_crypto")],
+        [InlineKeyboardButton("🎨 Нарисуй картинку", callback_data="draw_info"), InlineKeyboardButton("😂 Анекдот", callback_data="joke")]
+    ]
+    await update.message.reply_text(
+        "Здарова! Я Вася. Выбирай, как тебе удобнее оплатить книгу 'Промпт в карман':",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    
+    if query.data == "buy_rub":
+        if not PROVIDER_TOKEN:
+            await query.message.reply_text("💸 Официалка на профилактике. Переведи 490 руб. на карту: [НОМЕР КАРТЫ] и напиши админу @Vera_Shtep.")
+        else:
+            await context.bot.send_invoice(
+                chat_id=query.message.chat_id, title="Книга 'Нейро без понтов'", description="Полная версия + клуб.",
+                payload="book_payment_490", provider_token=PROVIDER_TOKEN, currency="RUB",
+                prices=[LabeledPrice("Книга", 49000)], start_parameter="book-sale", need_email=True
+            )
+            
+    elif query.data == "buy_crypto":
+        is_working, off_hours_msg = check_work_time()
+        text = (
+            "💎 Оплата в криптовалюте (USDT TRC-20)\n\n"
+            "Переведите 6 USDT (около 490 руб. по курсу) на кошелек:\n"
+            f"`{MY_WALLET_ADDRESS}`\n\n"
+            "⚠️ ВАЖНО: После перевода нажми кнопку ниже и отправь скриншот чека!\n"
+        )
+        if not is_working: text += f"\n{off_hours_msg}"
+        keyboard = [[InlineKeyboardButton("📸 Я перевел(а), отправить скриншот", callback_data="send_screenshot")]]
+        await query.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+
+    elif query.data == "send_screenshot":
+        is_working, off_hours_msg = check_work_time()
+        if is_working:
+            await query.message.reply_text("Отлично! Жду скриншот сюда в чат (просто прикрепи фото). Как только я увижу перевод, сразу пришлю книгу! 👇")
+        else:
+            await query.message.reply_text(f"{off_hours_msg}\n\nПрикрепляй скриншот сюда 👇")
+
+    elif query.data == "joke":
+        await query.message.reply_text(random.choice(JOKES))
+    elif query.data == "draw_info":
+        await query.message.reply_text("Напиши мне: «Вася, нарисуй кота в космосе» и я наколдую картинку!")
+
+async def precheckout_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.pre_checkout_query.answer(ok=True)
+
+async def successful_payment_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("💸 Оплата картой прошла! Ща всё вышлю...")
+    await deliver_book_and_invite(context, update.message.chat_id)
+
+async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.message.from_user.id
+    user_name = update.message.from_user.first_name
+    is_working, off_hours_msg = check_work_time()
+    
+    if is_working:
+        await update.message.reply_text("✅ Скриншот получен! Проверяю перевод, через пару минут пришлю книгу.")
+    else:
+        await update.message.reply_text("✅ Скриншот сохранен! Отправлю книгу утром, как только проснусь.")
+    
+    try:
+        await context.bot.forward_message(chat_id=ADMIN_ID, from_chat_id=update.message.chat_id, message_id=update.message.message_id)
+        await context.bot.send_message(
+            chat_id=ADMIN_ID, 
+            text=f"🔔 Пришел скриншот от {user_name} (ID: {user_id}). Проверь SafePal!\nЧтобы выдать книгу, напиши мне команду: /give {user_id}"
+        )
+    except Exception as e:
+        print(f"Ошибка пересылки админу: {e}")
+
+async def give_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message.from_user.id != ADMIN_ID: return
+    if not context.args:
+        await update.message.reply_text("Напиши ID пользователя: /give 123456789")
+        return
+    
+    try:
+        target_id = int(context.args[0])
+        await update.message.reply_text(f"Выдаю книгу пользователю {target_id}...")
+        await deliver_book_and_invite(context, target_id)
+        await update.message.reply_text("✅ Готово!")
+    except Exception as e:
+        await update.message.reply_text(f"Ошибка: {e}")
+
+# ==================== СТАРЫЕ ФУНКЦИИ (Спам и чат) ====================
 async def send_joke(update: Update):
-    joke = random.choice(JOKES)
-    await update.message.reply_text(f"Ага, держи:\n\n{joke}\n\nНу как тебе?")
+    await update.message.reply_text(f"Ага, держи:\n\n{random.choice(JOKES)}\n\nНу как тебе?")
 
-# ==================== КОМАНДЫ ====================
 async def anekdot_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_joke(update)
 
 async def news_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("📰 Ща гляну, чё пишут...")
-    try:
-        facts = [
-            "1. В мире опять кто-то что-то не поделил.",
-            "2. Курс валют скачет, как всегда.",
-            "3. Ученые опять что-то изобрели.",
-            "4. В спорте вчера был огонь.",
-            "5. Погода шепчет..."
-        ]
-        random.shuffle(facts)
-        news_text = "\n".join(facts[:3])
-        reply = f"📰 Ну вот, пишут:\n\n{news_text}\n\nВроде всё. Остальное — скукота."
-        await update.message.reply_text(reply)
-    except Exception:
-        await update.message.reply_text("😅 Новости сегодня засекречены.")
+    await update.message.reply_text("📰 Ща гляну, чё пишут...\n\n1. В мире опять кто-то что-то не поделил.\n2. Курс валют скачет.\n3. Погода шепчет...\n\nВроде всё. Остальное — скукота.")
 
-# ==================== ОЧИСТКА СИСТЕМНЫХ СООБЩЕНИЙ ====================
 async def delete_service_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message and (update.message.left_chat_member or update.message.new_chat_members):
-        try:
-            await update.message.delete()
-        except:
-            pass
+        try: await update.message.delete()
+        except: pass
 
-# ==================== УМНЫЙ АНТИСПАМ ====================
 async def check_spam(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # 👇 ВАЖНО: Не трогаем сообщения самого бота (картинки)
-    if update.message.from_user.id == context.bot.id:
-        return
-
-    if not update.message or not update.message.text:
-        return
+    if update.message.from_user.id == context.bot.id: return
+    if not update.message or not update.message.text: return
     user_id = update.message.from_user.id
     chat_id = update.effective_chat.id
-
-    if PASS_PHRASE in update.message.text.lower():
-        return
-
-    is_admin = False
-    if user_id in ALLOWED_IDS:
-        is_admin = True
+    if PASS_PHRASE in update.message.text.lower(): return
+    
+    is_admin = user_id in ALLOWED_IDS
     if not is_admin:
         try:
             member = await context.bot.get_chat_member(chat_id, user_id)
-            if member.status in ['administrator', 'creator']:
-                is_admin = True
-        except Exception as e:
-            print(f"[SPAM] error {user_id}: {e}")
-
+            if member.status in ['administrator', 'creator']: is_admin = True
+        except: pass
+        
     text = update.message.text
     is_spam = False
-
     if not is_admin:
-        if "http://" in text or "https://" in text or "t.me/" in text:
-            is_spam = True
+        if "http://" in text or "https://" in text or "t.me/" in text: is_spam = True
         emoji_pattern = re.compile("[\U0001F600-\U0001F64F\U0001F300-\U0001F5FF\U0001F680-\U0001F6FF\U0001F1E0-\U0001F1FF\U00002702-\U000027B0]+")
-        if len(emoji_pattern.findall(text)) >= 5:
-            is_spam = True
-
+        if len(emoji_pattern.findall(text)) >= 5: is_spam = True
+        
     if is_spam:
         try:
             await update.message.delete()
             warning = await context.bot.send_message(chat_id=chat_id, text=f"⚠️ {update.message.from_user.first_name}, тут ссылки и спам кидать нельзя!")
             await asyncio.sleep(10)
             await warning.delete()
-        except:
-            pass
+        except: pass
         raise ApplicationHandlerStop
 
-# ==================== ОБРАБОТЧИК СООБЩЕНИЙ ====================
 async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not update.message.text:
-        return
+    if not update.message or not update.message.text: return
     user_text = update.message.text.strip()
     user_name = update.message.from_user.first_name
     username = update.message.from_user.username
@@ -340,65 +333,42 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
     user_id = update.message.from_user.id
     user_messages_count[user_id] += 1
 
-    is_admin = False
-    if user_id in ALLOWED_IDS:
-        is_admin = True
-    else:
+    is_admin = user_id in ALLOWED_IDS
+    if not is_admin:
         try:
             member = await context.bot.get_chat_member(chat_id, user_id)
-            if member.status in ['administrator', 'creator']:
-                is_admin = True
-        except:
-            pass
+            if member.status in ['administrator', 'creator']: is_admin = True
+        except: pass
 
     last = last_questions[chat_id]
     if last["text"] and last["text"].lower() == user_text.lower():
-        if (datetime.now() - last["time"]).seconds < 60:
-            return
+        if (datetime.now() - last["time"]).seconds < 60: return
     last_questions[chat_id] = {"text": user_text, "time": datetime.now()}
 
     if any(word in user_text.lower() for word in ["анекдот", "пошути", "расскажи шутку"]):
-        await send_joke(update)
-        return
+        await send_joke(update); return
 
-    # 👇 ПРОВЕРКА НА ГЕНЕРАЦИЮ КАРТИНКИ 👇
     draw_keywords = ["нарисуй", "сделай картинку", "сгенерируй", "нарисуй картинку", "покажи картинку"]
     text_lower = user_text.lower()
-    
     if any(kw in text_lower for kw in draw_keywords):
-        # Вырезаем промпт: берём всё после ключевого слова
         prompt = user_text
         for kw in draw_keywords:
             if kw in text_lower:
                 idx = text_lower.find(kw) + len(kw)
                 prompt = user_text[idx:].strip(" ,.!?:;")
                 break
-        
-        # Если после ключевого слова ничего нет (например, просто "нарисуй"), 
-        # попробуем взять текст из цитируемого сообщения (если это ответ на сообщение)
-        if not prompt and update.message.reply_to_message:
-            prompt = update.message.reply_to_message.text or ""
-        
+        if not prompt and update.message.reply_to_message: prompt = update.message.reply_to_message.text or ""
         if not prompt:
-            await update.message.reply_text("А что рисовать-то? Напиши: «Вася, нарисуй кота в космосе»")
-            return
-        
+            await update.message.reply_text("А что рисовать-то? Напиши: «Вася, нарисуй кота в космосе»"); return
         await update.message.reply_text("🎨 Ща накалякаю...")
         await update.message.chat.send_action(action="upload_photo")
-        
-        # Генерируем в фоне (чтобы не вешать бота)
         image_bytes = await asyncio.to_thread(generate_image, prompt)
-        
-        if image_bytes:
-            await update.message.reply_photo(photo=BytesIO(image_bytes), caption=f"Держи: {prompt}")
-        else:
-            await update.message.reply_text("😅 Чё-то кисть засохла. Попробуй ещё раз или переформулируй.")
+        if image_bytes: await update.message.reply_photo(photo=BytesIO(image_bytes), caption=f"Держи: {prompt}")
+        else: await update.message.reply_text("😅 Чё-то кисть засохла. Попробуй ещё раз.")
         return
 
-    # Обычный текстовый ответ
     await update.message.chat.send_action(action="typing")
     reply = ask_ai(user_text, user_name, username, chat_id, user_id, is_admin)
-    
     if reply:
         await update.message.reply_text(reply)
         asyncio.create_task(asyncio.to_thread(extract_facts, user_text, reply, user_id))
@@ -407,17 +377,24 @@ async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 # ==================== ЗАПУСК ====================
 def main():
-    print("🚀 Запуск Васи Пердюкова с рисовалкой...")
+    print("🚀 Запуск Васи с оплатой, расписанием и книгой...")
     app = Application.builder().token(BOT_TOKEN).build()
 
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("give", give_command))
     app.add_handler(CommandHandler("anekdot", anekdot_command))
     app.add_handler(CommandHandler("news", news_command))
-
+    
+    app.add_handler(CallbackQueryHandler(button_handler))
+    app.add_handler(PreCheckoutQueryHandler(precheckout_callback))
+    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment_callback))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_screenshot))
+    
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, check_spam), group=0)
     app.add_handler(MessageHandler(filters.StatusUpdate.ALL, delete_service_messages), group=0)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_all_messages), group=1)
 
-    print("✅ Вася на посту! Теперь с кисточкой.")
+    print("✅ Вася готов к работе 24/7!")
     app.run_polling(close_loop=False)
 
 if __name__ == "__main__":

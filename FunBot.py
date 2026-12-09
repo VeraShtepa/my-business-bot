@@ -193,7 +193,7 @@ async def deliver_book_and_invite(context: ContextTypes.DEFAULT_TYPE, target_cha
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [
         [InlineKeyboardButton("💳 Оплатить картой РФ (490 ₽)", callback_data="buy_rub")],
-        [InlineKeyboardButton("💎 Оплатить криптой (SafePal)", callback_data="buy_crypto")],
+        [InlineKeyboardButton("💎 Оплатить криптой (BEP-20)", callback_data="buy_crypto")],
         [InlineKeyboardButton("🎨 Нарисуй картинку", callback_data="draw_info"), InlineKeyboardButton("😂 Анекдот", callback_data="joke")]
     ]
     await update.message.reply_text(
@@ -218,8 +218,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif query.data == "buy_crypto":
         is_working, off_hours_msg = check_work_time()
         text = (
-            "💎 Оплата в криптовалюте (USDT TRC-20)\n\n"
-            "Переведите 6 USDT (около 490 руб. по курсу) на кошелек:\n"
+            "💎 Оплата в криптовалюте (USDT BEP-20)\n\n"
+            "Переведите 6 USDT (около 490 руб. по курсу) на кошелек (сеть BNB Smart Chain):\n"
             f"`{MY_WALLET_ADDRESS}`\n\n"
             "⚠️ ВАЖНО: После перевода нажми кнопку ниже и отправь скриншот чека!\n"
         )
@@ -260,7 +260,7 @@ async def handle_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.forward_message(chat_id=ADMIN_ID, from_chat_id=update.message.chat_id, message_id=update.message.message_id)
         await context.bot.send_message(
             chat_id=ADMIN_ID, 
-            text=f"🔔 Пришел скриншот от {user_name} (ID: {user_id}). Проверь SafePal!\nЧтобы выдать книгу, напиши мне команду: /give {user_id}"
+            text=f"🔔 Пришел скриншот от {user_name} (ID: {user_id}). Проверь QR Wallet!\nЧтобы выдать книгу, напиши мне команду: /give {user_id}"
         )
     except Exception as e:
         print(f"Ошибка пересылки админу: {e}")
